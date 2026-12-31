@@ -18,6 +18,29 @@ from parser_structured import get_parser, update_parser
 
 BRACKET_PAIRS = {'(': ')', ')': '(', '{': '}', '}': '{', '[': ']', ']': '['}
 
+def _column_encoding(doc) -> tuple[str, int]:
+    """Python codec and bytes per LSP code unit, without a byte-order mark."""
+    encoding = getattr(getattr(doc, "position_codec", None), "encoding", None)
+    if encoding == "utf-8":
+        return "utf-8", 1
+    if encoding == "utf-32":
+        return "utf-32-le", 4
+    return "utf-16-le", 2  # LSP default
+
+def _python_column(doc, line: str, character: int) -> int:
+    if line.isascii():
+        return character
+    codec, size = _column_encoding(doc)
+    # A client offset inside a multibyte character stops before that character.
+    prefix = line[:character].encode(codec)[:character * size]
+    return len(prefix.decode(codec, errors="ignore"))
+
+def _client_column(doc, line: str, index: int) -> int:
+    if line.isascii():
+        return index
+    codec, size = _column_encoding(doc)
+    return len(line[:index].encode(codec)) // size
+
 def find_hover_token_with_segment(line: str, char: int) -> tuple[str, int] | None:
     if char > len(line):
         return None
@@ -55,7 +78,7 @@ def handle_hover(ls: LanguageServer, params: HoverParams) -> Hover | None:
         return None
 
     line = lines[params.position.line]
-    char = params.position.character
+    char = _python_column(doc, line, params.position.character)
 
     token_info = find_hover_token_with_segment(line, char)
     if not token_info:
@@ -100,7 +123,8 @@ def handle_completion(ls: LanguageServer, params: CompletionParams) -> list[Comp
     if params.position.line >= len(lines):
         return []
 
-    line = lines[params.position.line][:params.position.character]
+    line = lines[params.position.line]
+    line = line[:_python_column(doc, line, params.position.character)]
     match = re.search(r'([\w.]+)$', line)
     if not match:
         return []
@@ -156,18 +180,20 @@ def handle_highlight(ls: LanguageServer, params: DocumentHighlightParams) -> lis
         return []
 
     line = lines[pos.line]
-    if pos.character >= len(line):
+    index = _python_column(doc, line, pos.character)
+    if index >= len(line):
         return []
 
-    char = line[pos.character]
-    if char in '([{':
-        match = _find_matching_bracket(lines, pos, step=1)
-    elif char in ')]}':
-        match = _find_matching_bracket(lines, pos, step=-1)
-    else:
+    char = line[index]
+    if char not in BRACKET_PAIRS:
         return []
 
+    scan_start = Position(line=pos.line, character=index)
+    match = _find_matching_bracket(lines, scan_start, step=1 if char in '([{' else -1)
     if match:
+        match = Position(
+            line=match.line, character=_client_column(doc, lines[match.line], match.character)
+        )
         return [
             DocumentHighlight(
                 range=Range(start=pos, end=Position(line=pos.line, character=pos.character + 1)),
