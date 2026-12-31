@@ -8,6 +8,10 @@ internals. They should keep passing across a parser rewrite (trie/word-tree)
 or a port to another language, as long as hover/completion/highlight keep
 behaving the same for the same input.
 """
+from types import SimpleNamespace
+
+import pytest
+
 from conftest import FakeDocument, load_fixture
 from handlers import find_hover_token_with_segment, handle_completion, handle_highlight, handle_hover
 
@@ -222,7 +226,38 @@ def test_handle_completion_filters_top_level_variables_by_prefix(fake_ls):
     assert [item.label for item in items] == ["Motor"]
 
 
+def test_hover_and_completion_after_supplementary_characters(fake_ls):
+    prefix = "label := '📦📦'; Show("
+    source = "VAR\n  Counter : INT;\nEND_VAR\nBEGIN\n" + prefix + "Counter);\n"
+    doc = fake_ls.workspace.add(FakeDocument(source))
+    # Each emoji occupies two UTF-16 code units in the client.
+    start = len(prefix) + 2
+    hover = handle_hover(fake_ls, _Params(doc.uri, 4, start + len("Counte")))
+    assert hover is not None
+    assert "Type: INT" in hover.contents.value
+
+    items = handle_completion(fake_ls, _Params(doc.uri, 4, start + len("Counter")))
+    assert [item.label for item in items] == ["Counter"]
+
+
 # --- handle_highlight ----------------------------------------------------------
+
+@pytest.mark.parametrize("encoding, width", [("utf-8", 7), ("utf-16", 3), ("utf-32", 2)])
+def test_highlight_uses_client_columns_in_both_directions(fake_ls, encoding, width):
+    source = "label := '中📦'; Show(\n  '中📦');\n"
+    doc = fake_ls.workspace.add(FakeDocument(source))
+    doc.position_codec = SimpleNamespace(encoding=encoding)
+    opening = len("label := ''; Show") + width
+    closing = len("  ''") + width
+
+    for line, column in [(0, opening), (1, closing)]:
+        highlights = handle_highlight(fake_ls, _Params(doc.uri, line, column))
+        ranges = {
+            (h.range.start.line, h.range.start.character, h.range.end.character)
+            for h in highlights
+        }
+        assert ranges == {(0, opening, opening + 1), (1, closing, closing + 1)}
+
 
 def test_handle_highlight_matches_outer_and_inner_parentheses(fake_ls):
     source = "IF (a AND (b OR c)) THEN\nx := 1;\nEND_IF;\n"
